@@ -1,6 +1,7 @@
 import os
 import sys
 import time
+import json
 import random
 import datetime
 import threading
@@ -13,6 +14,7 @@ if hasattr(sys.stdout, "reconfigure"):
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from logging.handlers import RotatingFileHandler
 from typing import Any, Optional, Tuple
+import requests
 import chess
 import berserk
 
@@ -119,7 +121,14 @@ def parse_time_seconds(val: Any, default: float = 60.0) -> float:
 
 class PanicFishBot:
     def __init__(self):
+        self.start_time = time.time()
+        self.last_stream_heartbeat = time.time()
+        self._current_stream_response: Optional[requests.Response] = None
+        self._stream_response_lock = threading.Lock()
+
         self._start_health_server()
+        self._start_stream_watchdog()
+
         self.token = config.LICHESS_API_TOKEN
         if not self.token or self.token == "your_lichess_token_here":
             logger.error("No valid LICHESS_API_TOKEN found in config/.env.")
@@ -137,16 +146,35 @@ class PanicFishBot:
     def _start_health_server(self):
         """Starts a lightweight multi-threaded HTTP health check endpoint for cloud platforms (Render, Fly.io, etc.)."""
         port = int(os.getenv("PORT", "10000"))
+        bot_instance = self
 
         class HealthHandler(BaseHTTPRequestHandler):
             def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-type", "text/plain; charset=utf-8")
-                self.end_headers()
-                self.wfile.write("Panic Fish Bot is running 24/7! 🐟".encode("utf-8"))
+                uptime = time.time() - bot_instance.start_time
+                elapsed = time.time() - bot_instance.last_stream_heartbeat
+                # Allow a 60s startup grace period; afterwards, require heartbeat within watchdog window + 15s margin
+                is_healthy = (uptime < 60.0) or (elapsed <= config.STREAM_WATCHDOG_TIMEOUT + 15.0)
+
+                if is_healthy:
+                    self.send_response(200)
+                    self.send_header("Content-type", "text/plain; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(
+                        f"Panic Fish Bot is HEALTHY! 🐟 | Uptime: {uptime:.0f}s | Last heartbeat: {elapsed:.1f}s ago\n".encode("utf-8")
+                    )
+                else:
+                    self.send_response(503)
+                    self.send_header("Content-type", "text/plain; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(
+                        f"Panic Fish Bot stream STALLED! ⚠️ | Last heartbeat: {elapsed:.1f}s ago (threshold: {config.STREAM_WATCHDOG_TIMEOUT}s)\n".encode("utf-8")
+                    )
 
             def do_HEAD(self):
-                self.send_response(200)
+                uptime = time.time() - bot_instance.start_time
+                elapsed = time.time() - bot_instance.last_stream_heartbeat
+                is_healthy = (uptime < 60.0) or (elapsed <= config.STREAM_WATCHDOG_TIMEOUT + 15.0)
+                self.send_response(200 if is_healthy else 503)
                 self.send_header("Content-type", "text/plain; charset=utf-8")
                 self.end_headers()
 
@@ -161,7 +189,82 @@ class PanicFishBot:
             except Exception as e:
                 logger.debug(f"Health server info: {e}")
 
-        threading.Thread(target=run_server, daemon=True).start()
+        threading.Thread(target=run_server, daemon=True, name="HealthServer").start()
+
+    def _start_stream_watchdog(self):
+        """Monitors stream heartbeat. If no keepalive or event received for STREAM_WATCHDOG_TIMEOUT seconds, force-closes the socket."""
+        def _watchdog():
+            while True:
+                time.sleep(5.0)
+                # Startup grace period of 60 seconds
+                if time.time() - self.start_time < 60.0:
+                    continue
+
+                elapsed = time.time() - self.last_stream_heartbeat
+                if elapsed > config.STREAM_WATCHDOG_TIMEOUT:
+                    logger.warning(
+                        f"⚠️ Stream watchdog alert: No keepalive or event received for {elapsed:.1f}s "
+                        f"(threshold: {config.STREAM_WATCHDOG_TIMEOUT}s). Forcing connection reset..."
+                    )
+                    with self._stream_response_lock:
+                        if self._current_stream_response is not None:
+                            try:
+                                # Forcibly shut down the socket at the OS/TCP level to unblock socket.recv()
+                                conn = getattr(self._current_stream_response.raw, "_connection", None)
+                                sock = getattr(conn, "sock", None) if conn else None
+                                if sock:
+                                    import socket
+                                    try:
+                                        sock.shutdown(socket.SHUT_RDWR)
+                                    except Exception:
+                                        pass
+                                self._current_stream_response.raw.close()
+                                self._current_stream_response.close()
+                            except Exception as close_err:
+                                logger.debug(f"Error closing hung stream response: {close_err}")
+                    # Allow brief cooldown before next check so MainThread has time to reconnect
+                    time.sleep(5.0)
+
+        threading.Thread(target=_watchdog, daemon=True, name="StreamWatchdog").start()
+
+    def stream_incoming_events_with_heartbeat(self):
+        """
+        Streams incoming events directly with socket-level read timeouts,
+        tracking raw keepalive newlines from Lichess so connection loss is detected in seconds.
+        """
+        url = "https://lichess.org/api/stream/event"
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Accept": "application/x-ndjson"
+        }
+        timeout = (config.STREAM_CONNECT_TIMEOUT, config.STREAM_READ_TIMEOUT)
+
+        with requests.get(url, headers=headers, stream=True, timeout=timeout) as response:
+            if response.status_code == 429:
+                raise requests.HTTPError("429 Client Error: Too Many Requests", response=response)
+            response.raise_for_status()
+
+            with self._stream_response_lock:
+                self._current_stream_response = response
+
+            try:
+                logger.info("Connected to Lichess event stream (watchdog active).")
+                for line in response.iter_lines():
+                    # CRITICAL: Lichess sends empty lines (\n) as keepalives every 6-10s.
+                    # We update the heartbeat on EVERY line (keepalive or JSON event)
+                    # so that idle periods do NOT trigger false-positive timeouts!
+                    self.last_stream_heartbeat = time.time()
+
+                    if line:
+                        try:
+                            event = json.loads(line.decode("utf-8"))
+                            yield event
+                        except json.JSONDecodeError as decode_err:
+                            logger.warning(f"Failed to decode event JSON: {decode_err} (raw: {line!r})")
+            finally:
+                with self._stream_response_lock:
+                    if self._current_stream_response is response:
+                        self._current_stream_response = None
 
     def verify_account(self, max_retries: int = 60, retry_delay: float = 3.0) -> bool:
         """Verifies authentication and BOT status, waiting for internet connection on boot."""
@@ -409,7 +512,7 @@ class PanicFishBot:
         backoff = 1
         while True:
             try:
-                for event in self.client.bots.stream_incoming_events():
+                for event in self.stream_incoming_events_with_heartbeat():
                     backoff = 1  # Reset backoff upon receiving events
                     event_type = event.get("type")
 
@@ -511,10 +614,21 @@ class PanicFishBot:
                                     stop_event.set()
                         logger.info(f"Game {game_id} marked as finished.")
 
+                # If the stream generator exited without an exception (e.g. server closed connection cleanly)
+                logger.info("Lichess event stream closed by server. Re-establishing connection...")
+                time.sleep(1.0)
+                backoff = 1
+
             except Exception as e:
-                logger.warning(f"Connection lost to Lichess events stream ({e}). Reconnecting in {backoff}s...")
-                time.sleep(backoff)
-                backoff = min(backoff * 2, 30)
+                err_str = str(e)
+                if "429" in err_str or "Too Many Requests" in err_str:
+                    logger.warning("Lichess 429 Rate Limit encountered on event stream. Backing off for 65s per Lichess API policy...")
+                    time.sleep(65.0)
+                    backoff = 1
+                else:
+                    logger.warning(f"Connection lost to Lichess events stream ({e}). Reconnecting in {backoff}s...")
+                    time.sleep(backoff)
+                    backoff = min(backoff * 2, 30)
 
 
 if __name__ == "__main__":

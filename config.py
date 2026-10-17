@@ -56,3 +56,8 @@ ACCEPT_VARIANTS = [v.strip() for v in ACCEPT_VARIANTS if v.strip()]
 # Maximum simultaneous active games (Shared Master Engine supports 15 simultaneous games with ~40MB RAM)
 MAX_CONCURRENT_GAMES = int(os.getenv("MAX_CONCURRENT_GAMES", "15"))
 
+# Stream and Connection Health Settings
+STREAM_CONNECT_TIMEOUT = float(os.getenv("STREAM_CONNECT_TIMEOUT", "15.0"))
+STREAM_READ_TIMEOUT = float(os.getenv("STREAM_READ_TIMEOUT", "60.0"))
+STREAM_WATCHDOG_TIMEOUT = float(os.getenv("STREAM_WATCHDOG_TIMEOUT", "90.0"))
+

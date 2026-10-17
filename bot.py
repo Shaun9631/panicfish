@@ -222,7 +222,8 @@ class PanicFishBot:
                                 self._current_stream_response.close()
                             except Exception as close_err:
                                 logger.debug(f"Error closing hung stream response: {close_err}")
-                    # Allow brief cooldown before next check so MainThread has time to reconnect
+                    # Reset watchdog timestamp to grant a clean cooldown window for MainThread to reconnect
+                    self.last_stream_heartbeat = time.time()
                     time.sleep(5.0)
 
         threading.Thread(target=_watchdog, daemon=True, name="StreamWatchdog").start()
@@ -244,12 +245,14 @@ class PanicFishBot:
                 raise requests.HTTPError("429 Client Error: Too Many Requests", response=response)
             response.raise_for_status()
 
+            # Initialize heartbeat on new connection established
+            self.last_stream_heartbeat = time.time()
             with self._stream_response_lock:
                 self._current_stream_response = response
 
             try:
                 logger.info("Connected to Lichess event stream (watchdog active).")
-                for line in response.iter_lines():
+                for line in response.iter_lines(chunk_size=None):
                     # CRITICAL: Lichess sends empty lines (\n) as keepalives every 6-10s.
                     # We update the heartbeat on EVERY line (keepalive or JSON event)
                     # so that idle periods do NOT trigger false-positive timeouts!

@@ -23,39 +23,39 @@ from panic_engine import PanicEngine, GameSession
 
 # Match start intro quotes (confident & slightly intimidating)
 INTRO_PHRASES = [
-    "Current rating: 3600. I am a terrifying predator.",
-    "Current rating: 3600. You are in deep water now.",
-    "Current rating: 3600. Apex of the food chain.",
-    "Current rating: 3600. You have no chance against me.",
-    "Current rating: 3600. I see mate in 47.",
-    "Current rating: 3600. Prepare to be dismantled.",
-    "Current rating: 3600. I have never lost a game in my life.",
+    "Current rating: {elo}. I am a terrifying predator.",
+    "Current rating: {elo}. You are in deep water now.",
+    "Current rating: {elo}. Apex of the food chain.",
+    "Current rating: {elo}. You have no chance against me.",
+    "Current rating: {elo}. I see mate in 47.",
+    "Current rating: {elo}. Prepare to be dismantled.",
+    "Current rating: {elo}. I have never lost a game in my life.",
 ]
 
 # Tier 1: Confident check quotes (3600 - 2400 Elo)
 CONFIDENT_FISH_PHRASES = [
-    "A minor scratch 🐟 (-300 elo)",
-    "Is that the best attack you have 🐟 (-300 elo)",
-    "Still rated higher than you 🐟 (-300 elo)",
-    "Nice check. But here comes the checkmate 🐟 (-300 elo)",
-    "Did you think that would scare me 🐟 (-300 elo)",
-    "One check won't save your position 🐟 (-300 elo)",
-    "You merely provoked me 🐟 (-300 elo)",
-    "Enjoy the check while you can 🐟 (-300 elo)",
+    "A minor scratch 🐟",
+    "Is that the best attack you have 🐟",
+    "Still rated higher than you 🐟",
+    "Nice check. But here comes the checkmate 🐟",
+    "Did you think that would scare me 🐟",
+    "One check won't save your position 🐟",
+    "You merely provoked me 🐟",
+    "Enjoy the check while you can 🐟",
 ]
 
 # Tier 2: Nervous / rattled check quotes (2100 - 900 Elo)
 SCARED_FISH_PHRASES = [
-    "Ahhh I'm in check 🐟 (-300 elo)",
-    "NOT LIKE THIS 🐟 (-300 elo)",
-    "My engine calculations are getting messy 🐟 (-300 elo)",
-    "You're making me nervous 🐟 (-300 elo)",
-    "My rating is slipping 🐟 (-300 elo)",
-    "Quit checking my king 🐟 (-300 elo)",
-    "I am losing my focus 🐟 (-300 elo)",
-    "Stop doing that 🐟 (-300 elo)",
-    "I can still school you 🐟 (-300 elo)",
-    "I'm still sharp. I'm still strong. 🐟 (-300 elo)",
+    "Ahhh I'm in check 🐟",
+    "NOT LIKE THIS 🐟",
+    "My engine calculations are getting messy 🐟",
+    "You're making me nervous 🐟",
+    "My rating is slipping 🐟",
+    "Quit checking my king 🐟",
+    "I am losing my focus 🐟",
+    "Stop doing that 🐟",
+    "I can still school you 🐟",
+    "I'm still sharp. I'm still strong. 🐟",
 ]
 
 # Tier 3: Potato & Panic check quotes (600, 300, and 0 Elo)
@@ -128,6 +128,7 @@ class PanicFishBot:
 
         self._start_health_server()
         self._start_stream_watchdog()
+        self._start_self_ping()
 
         self.token = config.LICHESS_API_TOKEN
         if not self.token or self.token == "your_lichess_token_here":
@@ -187,9 +188,35 @@ class PanicFishBot:
                 logger.info(f"Cloud health-check server listening on port {port}")
                 server.serve_forever()
             except Exception as e:
-                logger.debug(f"Health server info: {e}")
+                logger.error(f"Health server FAILED to start on port {port}: {e}. Cloud health checks will fail.")
 
         threading.Thread(target=run_server, daemon=True, name="HealthServer").start()
+
+    def _start_self_ping(self):
+        """
+        Keeps a Render Free instance awake. Render sleeps a service after 15 minutes with no
+        INBOUND HTTP request; the outbound Lichess stream does not count. Requesting our own public
+        URL goes through Render's proxy and resets that timer. Render sets RENDER_EXTERNAL_URL
+        automatically; SELF_PING_URL overrides it. With neither set (e.g. running locally) this is off.
+        """
+        url = (os.getenv("SELF_PING_URL", "").strip() or os.getenv("RENDER_EXTERNAL_URL", "").strip())
+        if not url:
+            logger.info("Self-ping disabled (no RENDER_EXTERNAL_URL or SELF_PING_URL set).")
+            return
+        interval = config.SELF_PING_INTERVAL
+        logger.info(f"Self-ping enabled: {url} every {interval:.0f}s")
+
+        def _ping_loop():
+            while True:
+                time.sleep(interval)
+                try:
+                    res = requests.get(url, timeout=30)
+                    # Any response (even 503 from a stalled stream) counts as inbound traffic
+                    logger.debug(f"Self-ping OK: HTTP {res.status_code}")
+                except Exception as e:
+                    logger.warning(f"Self-ping to {url} failed: {e}")
+
+        threading.Thread(target=_ping_loop, daemon=True, name="SelfPing").start()
 
     def _start_stream_watchdog(self):
         """Monitors stream heartbeat. If no keepalive or event received for STREAM_WATCHDOG_TIMEOUT seconds, force-closes the socket."""
@@ -360,7 +387,7 @@ class PanicFishBot:
                             # Greeting chat (delayed 1.2s so player's browser WebSocket is connected)
                             def _send_greeting():
                                 time.sleep(1.2)
-                                self.send_chat(game_id, random.choice(INTRO_PHRASES))
+                                self.send_chat(game_id, random.choice(INTRO_PHRASES).format(elo=config.STARTING_ELO))
 
                             threading.Thread(target=_send_greeting, daemon=True).start()
 
@@ -450,19 +477,20 @@ class PanicFishBot:
 
         # Broadcast panic update if a new check occurred
         if new_check:
+            drop = f"(-{config.ELO_DROP_PER_CHECK} elo)"
             if current_elo <= 600:
                 quote = self._get_unique_quote(POTATO_FISH_PHRASES, session.used_quotes)
                 if current_elo <= config.MIN_ELO:
-                    self.send_chat(game_id, f"{quote} (0 elo)")
+                    self.send_chat(game_id, f"{quote} ({current_elo} elo)")
                 else:
-                    self.send_chat(game_id, f"{quote} 🐟 (-300 elo) (Rating: {current_elo} elo)")
+                    self.send_chat(game_id, f"{quote} 🐟 {drop} (Rating: {current_elo} elo)")
             elif current_elo >= 2400:
                 quote = self._get_unique_quote(CONFIDENT_FISH_PHRASES, session.used_quotes)
-                self.send_chat(game_id, f"{quote} (Rating: {current_elo} elo)")
+                self.send_chat(game_id, f"{quote} {drop} (Rating: {current_elo} elo)")
             else:
                 # 2100 down to 900 Elo: Scared / Nervous quotes
                 quote = self._get_unique_quote(SCARED_FISH_PHRASES, session.used_quotes)
-                self.send_chat(game_id, f"{quote} (Rating: {current_elo} elo)")
+                self.send_chat(game_id, f"{quote} {drop} (Rating: {current_elo} elo)")
 
         # Reconstruct current board state
         board = chess.Board()
@@ -547,7 +575,7 @@ class PanicFishBot:
                             busy = len(self.active_games) >= config.MAX_CONCURRENT_GAMES
 
                         if busy:
-                            logger.info(f"Declining challenge from {challenger}: Bot is already in a game.")
+                            logger.info(f"Declining challenge from {challenger}: Already at max concurrent games ({config.MAX_CONCURRENT_GAMES}).")
                             try:
                                 self.client.bots.decline_challenge(challenge_id, reason="later")
                             except Exception:

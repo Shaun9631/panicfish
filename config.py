@@ -61,6 +61,3 @@ STREAM_CONNECT_TIMEOUT = float(os.getenv("STREAM_CONNECT_TIMEOUT", "15.0"))
 STREAM_READ_TIMEOUT = float(os.getenv("STREAM_READ_TIMEOUT", "60.0"))
 STREAM_WATCHDOG_TIMEOUT = float(os.getenv("STREAM_WATCHDOG_TIMEOUT", "90.0"))
 
-# Render Free keep-awake: seconds between self-pings (must stay under Render's 15-minute sleep timer)
-SELF_PING_INTERVAL = max(60.0, float(os.getenv("SELF_PING_INTERVAL", "600")))
-

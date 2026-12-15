@@ -14,27 +14,6 @@ import chess.engine
 
 logger = logging.getLogger(__name__)
 
-# Softmax tiers: elo -> (MultiPV candidates, search depth, temperature)
-SOFTMAX_TIERS = {
-    # Top Lichess GM Tiers (Ultra-low temperature: world-class GM intuition)
-    3300: (2, 14, 0.10),
-    3000: (3, 12, 0.16),
-    2700: (3, 10, 0.22),
-
-    # Lichess Master / Expert Tiers (2400-2100 Lichess Blitz)
-    2400: (4,  8, 0.32),
-    2100: (4,  6, 0.50),
-
-    # Lichess Club / Casual Tiers (1800-1500 Lichess Blitz)
-    1800: (4,  5, 0.80),
-    1500: (5,  5, 1.30),
-
-    # Lichess Beginner / Novice Tiers (Coherent Depth >= 3 + Smooth High Temperature)
-    1200: (5,  4, 2.00),
-    900:  (5,  3, 3.00),
-    600:  (6,  3, 4.20),
-}
-
 
 class GameSession:
     """Tracks state and check-based rating degradation for an individual match."""
@@ -109,50 +88,18 @@ class PanicEngine:
     def start(self):
         """Initializes the persistent master Stockfish process."""
         with self.engine_lock:
-            self._spawn_locked()
-
-    def _spawn_locked(self):
-        """Spawns Stockfish if it is not running. Caller must already hold engine_lock."""
-        if self.engine is not None:
-            return
-        logger.info(f"Spawning Master Stockfish instance from: {self.stockfish_path}")
-        self.engine = chess.engine.SimpleEngine.popen_uci(self.stockfish_path, timeout=30.0)
-        try:
-            self.engine.configure({
-                "Threads": 1,
-                "Hash": 8,
-                "UCI_LimitStrength": False,
-                "Skill Level": 20
-            })
-        except Exception as e:
-            logger.warning(f"Could not configure engine options: {e}")
-
-    def _restart_locked(self):
-        """Kills a dead or hung Stockfish and spawns a fresh one. Caller must hold engine_lock."""
-        if self.engine is not None:
-            try:
-                self.engine.close()
-            except Exception:
-                pass  # Process is already dead or unresponsive
-            self.engine = None
-        self._spawn_locked()
-
-    def _call_engine_locked(self, fn):
-        """
-        Runs fn(engine). If Stockfish has crashed or hung, restarts it and retries once.
-        Caller must hold engine_lock.
-        """
-        for attempt in (1, 2):
-            try:
-                if self.engine is None:
-                    self._spawn_locked()
-                return fn(self.engine)
-            except (chess.engine.EngineTerminatedError, chess.engine.EngineError, OSError) as e:
-                # OSError also covers TimeoutError (hung engine) and BrokenPipeError (dead process)
-                if attempt == 2:
-                    raise
-                logger.warning(f"Stockfish failed ({e!r}). Restarting engine and retrying once...")
-                self._restart_locked()
+            if self.engine is None:
+                logger.info(f"Spawning Master Stockfish instance from: {self.stockfish_path}")
+                self.engine = chess.engine.SimpleEngine.popen_uci(self.stockfish_path, timeout=30.0)
+                try:
+                    self.engine.configure({
+                        "Threads": 1,
+                        "Hash": 8,
+                        "UCI_LimitStrength": False,
+                        "Skill Level": 20
+                    })
+                except Exception as e:
+                    logger.warning(f"Could not configure engine options: {e}")
 
     def close(self):
         """Terminates the master engine process cleanly."""
@@ -227,15 +174,17 @@ class PanicEngine:
 
 
         with self.engine_lock:
+            if not self.engine:
+                self.start()
 
             # Tier 5: 300 Elo - Passive Error Choice (Worst 3 candidates at Depth 1)
             if current_elo <= 300:
                 try:
-                    analysis = self._call_engine_locked(lambda eng: eng.analyse(
+                    analysis = self.engine.analyse(
                         board,
                         chess.engine.Limit(depth=1),
                         multipv=min(5, len(legal_moves))
-                    ))
+                    )
                     worst_3 = [entry["pv"][0] for entry in analysis[-3:] if entry.get("pv")]
                     if worst_3:
                         chosen = random.choice(worst_3)
@@ -247,18 +196,35 @@ class PanicEngine:
 
             # Tier 2: 3300 - 600 Elo - Unified Softmax Temperature & Depth Scaling over MultiPV
             if current_elo <= 3300:
-                # Snap to the nearest tier so any ELO_DROP_PER_CHECK value (not just 300) maps sensibly
-                tier = min(SOFTMAX_TIERS, key=lambda k: abs(k - current_elo))
-                mpv, d, temp = SOFTMAX_TIERS[tier]
+                softmax_cfg = {
+                    # Top Lichess GM Tiers (Ultra-low temperature: world-class GM intuition)
+                    3300: (2, 14, 0.10),
+                    3000: (3, 12, 0.16),
+                    2700: (3, 10, 0.22),
+
+                    # Lichess Master / Expert Tiers (2400-2100 Lichess Blitz)
+                    2400: (4,  8, 0.32),
+                    2100: (4,  6, 0.50),
+
+                    # Lichess Club / Casual Tiers (1800-1500 Lichess Blitz)
+                    1800: (4,  5, 0.80),
+                    1500: (5,  5, 1.30),
+
+                    # Lichess Beginner / Novice Tiers (Coherent Depth >= 3 + Smooth High Temperature)
+                    1200: (5,  4, 2.00),
+                    900:  (5,  3, 3.00),
+                    600:  (6,  3, 4.20),
+                }
+                mpv, d, temp = softmax_cfg.get(current_elo, (5, 4, 2.00))
                 try:
-                    analysis = self._call_engine_locked(lambda eng: eng.analyse(
+                    analysis = self.engine.analyse(
                         board,
                         chess.engine.Limit(depth=d, time=0.25),
                         multipv=min(mpv, len(legal_moves))
-                    ))
+                    )
                     chosen = self._softmax_sample(analysis, temp)
                     if chosen:
-                        logger.info(f"Softmax Sampling ({current_elo} Elo -> tier {tier}, T={temp}, D={d}, MPV={mpv}): Played {chosen.uci()}")
+                        logger.info(f"Softmax Sampling ({current_elo} Elo, T={temp}, D={d}, MPV={mpv}): Played {chosen.uci()}")
                         return chosen
                 except Exception as e:
                     logger.warning(f"Softmax analysis error: {e}")
@@ -267,7 +233,7 @@ class PanicEngine:
             # Tier 1: 3600 Elo - God-Mode (Uncapped Depth)
             actual_time = max(0.1, min(time_limit, 1.0))
             try:
-                res = self._call_engine_locked(lambda eng: eng.play(board, chess.engine.Limit(time=actual_time)))
+                res = self.engine.play(board, chess.engine.Limit(time=actual_time))
                 logger.info(f"God-Mode (3600 Elo): Played {res.move.uci()} (Time: {actual_time}s)")
                 return res.move
             except Exception as e:
